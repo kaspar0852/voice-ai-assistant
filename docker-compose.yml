@@ -1,0 +1,108 @@
+services:
+  api:
+    build: .
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql://afd:afd_dev_password@postgres:5432/ai_front_desk
+      REDIS_URL: redis://redis:6379/0
+      AUTH_JWT_SECRET: ${AUTH_JWT_SECRET:-local-development-secret-change-before-deployment-000}
+      TENANT_ADMIN_URL: http://tenant-admin:8002
+      IDENTITY_SERVICE_URL: http://identity:8001
+      IDENTITY_SERVICE_TOKEN: ${IDENTITY_SERVICE_TOKEN:-local-identity-service-token-change-before-deployment}
+      FRONTEND_ORIGIN: http://localhost:5173
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      tenant-admin:
+        condition: service_healthy
+
+  identity:
+    build:
+      context: .
+      dockerfile: identity_service/Dockerfile
+    ports:
+      - "8001:8001"
+    environment:
+      DATABASE_URL: postgresql://afd:afd_dev_password@postgres:5432/ai_front_desk
+      REDIS_URL: redis://redis:6379/0
+      AUTH_JWT_SECRET: ${AUTH_JWT_SECRET:-local-development-secret-change-before-deployment-000}
+      IDENTITY_SERVICE_TOKEN: ${IDENTITY_SERVICE_TOKEN:-local-identity-service-token-change-before-deployment}
+      FRONTEND_ORIGIN: http://localhost:5173
+      COOKIE_SECURE: "false"
+      BOOTSTRAP_ADMIN_EMAIL: ${BOOTSTRAP_ADMIN_EMAIL:-}
+      BOOTSTRAP_ADMIN_PASSWORD: ${BOOTSTRAP_ADMIN_PASSWORD:-}
+      BOOTSTRAP_ADMIN_NAME: ${BOOTSTRAP_ADMIN_NAME:-System Administrator}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8001/health')"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  tenant-admin:
+    build:
+      context: .
+      dockerfile: tenant_admin_service/Dockerfile
+    ports:
+      - "8002:8002"
+    environment:
+      DATABASE_URL: postgresql://afd:afd_dev_password@postgres:5432/ai_front_desk
+      AUTH_JWT_SECRET: ${AUTH_JWT_SECRET:-local-development-secret-change-before-deployment-000}
+      IDENTITY_SERVICE_TOKEN: ${IDENTITY_SERVICE_TOKEN:-local-identity-service-token-change-before-deployment}
+      IDENTITY_SERVICE_URL: http://identity:8001
+      FRONTEND_ORIGIN: http://localhost:5173
+      LOGO_DIR: /var/lib/afd/logos
+    volumes:
+      - tenant_logos:/var/lib/afd/logos
+    depends_on:
+      postgres:
+        condition: service_healthy
+      identity:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8002/health')"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  postgres:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_DB: ai_front_desk
+      POSTGRES_USER: afd
+      POSTGRES_PASSWORD: afd_dev_password
+    ports:
+      - "5432:5432"
+    volumes:
+      - ./db/schema.sql:/docker-entrypoint-initdb.d/01_schema.sql:ro
+      - ./db/identity_schema.sql:/docker-entrypoint-initdb.d/02_identity_schema.sql:ro
+      - ./db/tenant_admin_schema.sql:/docker-entrypoint-initdb.d/03_tenant_admin_schema.sql:ro
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U afd -d ai_front_desk"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+volumes:
+  postgres_data:
+  tenant_logos:

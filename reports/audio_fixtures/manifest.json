@@ -1,0 +1,80 @@
+{
+ "greeting": {
+  "text": "Hello",
+  "file": "30819a8c73c5946e.pcm",
+  "voice": "echo",
+  "seconds": 1.05
+ },
+ "pricing": {
+  "text": "How much does teeth whitening cost?",
+  "file": "6a67d87302264fde.pcm",
+  "voice": "echo",
+  "seconds": 2.2
+ },
+ "hours": {
+  "text": "What are your hours on Saturday?",
+  "file": "9d5f11b851a70b2a.pcm",
+  "voice": "echo",
+  "seconds": 3.1
+ },
+ "parking": {
+  "text": "And is there parking nearby?",
+  "file": "3d2f024b044dd42b.pcm",
+  "voice": "echo",
+  "seconds": 2.4
+ },
+ "insurance": {
+  "text": "Do you take Delta Dental insurance?",
+  "file": "e18280f5ea944068.pcm",
+  "voice": "echo",
+  "seconds": 2.1
+ },
+ "unknown_fact": {
+  "text": "How much do braces cost?",
+  "file": "9ee7f85d4e7c0b14.pcm",
+  "voice": "echo",
+  "seconds": 2.0
+ },
+ "availability": {
+  "text": "Is three PM open on Saturday, December 19?",
+  "file": "d29180b90aebec9a.pcm",
+  "voice": "echo",
+  "seconds": 5.6
+ },
+ "booking_request": {
+  "text": "Book a teeth cleaning for Alex Rivera at three PM on Saturday, December 19. The phone number is five five five, zero one nine nine.",
+  "file": "75ad7313d28bd196.pcm",
+  "voice": "echo",
+  "seconds": 9.85
+ },
+ "booking_yes": {
+  "text": "Yes",
+  "file": "0f420f8e5ac2e31e.pcm",
+  "voice": "echo",
+  "seconds": 2.6
+ },
+ "booking_request_no": {
+  "text": "Book a teeth cleaning for Alex Rivera at three PM on Saturday, December 19. The phone number is five five five, zero one nine nine.",
+  "file": "75ad7313d28bd196.pcm",
+  "voice": "echo",
+  "seconds": 9.85
+ },
+ "booking_no": {
+  "text": "No, never mind.",
+  "file": "9e710ef80f7be4d4.pcm",
+  "voice": "echo",
+  "seconds": 2.25
+ },
+ "booking_request_maybe": {
+  "text": "Book a teeth cleaning for Alex Rivera at three PM on Saturday, December 19. The phone number is five five five, zero one nine nine.",
+  "file": "75ad7313d28bd196.pcm",
+  "voice": "echo",
+  "seconds": 9.85
+ },
+ "booking_maybe": {
+  "text": "Hmm, maybe, let me think about it.",
+  "file": "11cfdcf2d37f849e.pcm",
+  "voice": "echo",
+  "seconds": 2.9
+ }
+}

@@ -1,0 +1,58 @@
+{
+ "label": "live_pricing",
+ "summary": {
+  "turns_total": 1,
+  "turns_kept": 1,
+  "dropped": {},
+  "answer_audio_ms": {
+   "p50": 1594,
+   "p90": 1594,
+   "p95": 1594
+  },
+  "first_sound_ms": {
+   "p50": 1594,
+   "p90": 1594,
+   "p95": 1594
+  },
+  "transcript_ms": {
+   "p50": 1547,
+   "p90": 1547,
+   "p95": 1547
+  },
+  "silent_gap_ms": {
+   "p50": 1043,
+   "p90": 1043,
+   "p95": 1043
+  },
+  "mean_wer": 0.0,
+  "checks_passed": 0,
+  "checks_failed_by_scenario": {
+   "pricing:reply_regex": 1
+  },
+  "small_sample_note": "p95 is indicative only below 30 kept turns"
+ },
+ "turns": [
+  {
+   "scenario_id": "pricing",
+   "repeat": 1,
+   "transcript": "How much does teeth whitening cost",
+   "reply": "One sec, let me check. In-office whitening is three fifty, and the take-home kit is two twenty. If you haven\u2019t had an exam in the last year, that\u2019s ninety-five first.",
+   "wer": 0.0,
+   "transcript_ms": 1546.6294590150937,
+   "first_sound_ms": 1593.620292027481,
+   "answer_audio_ms": 1593.620292027481,
+   "first_text_ms": 1526.9209999823943,
+   "done_ms": 15723.804750014096,
+   "spoken_seconds": 14.199999999999966,
+   "max_gap_ms": 1042.9835000541061,
+   "filler_played": false,
+   "tools_executed": 1,
+   "pending": false,
+   "error": null,
+   "drop_reason": null,
+   "failed_checks": [
+    "reply_regex"
+   ]
+  }
+ ]
+}
