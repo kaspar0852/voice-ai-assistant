@@ -10,7 +10,7 @@ from typing import Any
 
 from app.agents.agent import approved_action_reply, classify_confirmation_reply
 from app.services.conversation_store import PendingAction
-from app.services import call_log
+from app.services import call_log, claim_guard
 from app.services.tenant_context import tenant_scope
 from app.tools.registry import execute_validated_tool
 
@@ -97,6 +97,15 @@ class ActionGate:
                 f"The system verified the caller's approval and finished the request. Tell the caller this now, in your own warm words, keeping every detail: {reply}",
                 pending.tool_name,
             )
+
+    async def check_spoken(self, spoken: str) -> GateOutcome | None:
+        if not await claim_guard.unverified_claims(spoken, self._conversation_id, self._tenant_id):
+            return None
+        return GateOutcome(
+            "false_claim",
+            "Correction: you just told the caller something was booked, cancelled or moved, but the system has not done it. "
+            "Tell the caller now that nothing has changed yet, then ask if they want you to go ahead.",
+        )
 
     async def hear_caller(self, utterance: str) -> GateOutcome | None:
         if await self.pending() is None:

@@ -4,6 +4,7 @@ import { ArrowLeft, Check, Palette, Upload } from "lucide-react";
 import { saveClinicSettings, uploadClinicLogo } from "../api/portal";
 import type { ClinicSettings } from "../types";
 import { PortalHeader, VoiceSelect } from "./AdminConsole";
+import { ScheduleSettings } from "./ScheduleSettings";
 
 const PALETTES: ClinicSettings["palette"][] = ["ocean", "sage", "rose", "slate"];
 
@@ -49,7 +50,7 @@ export function ClinicSettingsPage({
     <main className="portal-main settings-main">
       <Button appearance="subtle" icon={<ArrowLeft size={16} />} onClick={onBack}>Back to front desk</Button>
       <section className="portal-page-heading settings-heading">
-        <div><span className="portal-kicker">Workspace preferences</span><h1>Make it yours.</h1><p>Choose how your front desk looks and sounds to patients.</p></div>
+        <div><span className="portal-kicker">Workspace preferences</span><h1>Make it yours.</h1><p>Set your hours and services, and how your front desk looks and sounds.</p></div>
       </section>
       {error && <MessageBar intent="error">{error}</MessageBar>}
       {message && <MessageBar intent="success">{message}</MessageBar>}
@@ -83,6 +84,7 @@ export function ClinicSettingsPage({
           <Button appearance="primary" icon={<Check size={16} />} onClick={() => void save()} disabled={busy}>Save preferences</Button>
         </Card>
       </div>
+      <ScheduleSettings token={token} onClinicChange={onClinicChange} />
     </main>
   </div>;
 }

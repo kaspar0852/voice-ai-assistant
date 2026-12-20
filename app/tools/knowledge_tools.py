@@ -4,6 +4,7 @@ from typing import Any
 
 from app.rag.embeddings import EmbeddingProvider, OpenAIEmbeddingProvider
 from app.rag.retriever import HybridRetriever
+from app.services.clinic_profile import current_profile_or_none
 from app.services.security import wrap_untrusted_kb_excerpt
 from app.services.tenant_context import get_current_tenant_id
 
@@ -98,6 +99,13 @@ class KnowledgeService:
             top_k=top_k,
             min_vector_score=min_vector_score,
         )
+        profile = await current_profile_or_none()
+        excerpts = [
+            (res, profile.filter_reference(res.chunk.raw_content) if profile else res.chunk.raw_content)
+            for res in results
+            if not (profile and profile.configured and "pricing" in res.chunk.section.lower())
+        ]
+        results = [res for res, _ in excerpts]
         if not results:
             return {
                 "found": False,
@@ -119,11 +127,11 @@ class KnowledgeService:
                     "source": res.chunk.source,
                     "section": res.chunk.section,
                     "content": wrap_untrusted_kb_excerpt(
-                        res.chunk.source, res.chunk.section, res.chunk.raw_content
+                        res.chunk.source, res.chunk.section, text
                     ),
                     "relevance_score": round(res.rrf_score, 5),
                 }
-                for res in results
+                for res, text in excerpts
             ],
         }
 

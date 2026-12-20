@@ -748,3 +748,11 @@ body,
 .stat-card strong { color: #1e3029; font-size: 1.7rem; letter-spacing: -.03em; }
 .stat-card span { color: #74827b; font-size: .76rem; }
 @media (max-width: 860px) { .workspace-split { grid-template-columns: 1fr; } .work-list li { flex-wrap: wrap; } }
+
+.schedule-settings { margin-top: 18px; }
+.schedule-settings input, .schedule-settings select { min-height: 36px; padding: 0 10px; border: 1px solid #dfe7e2; border-radius: 9px; color: #2c3d35; background: #fff; font: inherit; font-size: .8rem; }
+.schedule-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 9px; }
+.schedule-row > strong { width: 92px; font-size: .82rem; }
+.schedule-row input:not([type]) { flex: 1 1 200px; }
+.schedule-range { display: inline-flex; align-items: center; gap: 5px; }
+.test-turn { margin-bottom: 9px; font-size: .84rem; white-space: pre-wrap; }

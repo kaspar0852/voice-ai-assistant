@@ -9,6 +9,9 @@ from typing import Any, Protocol
 import httpx
 import phonenumbers
 
+from app.services.clinic_profile import ProfileUnavailable, current_profile
+from app.services.tenant_context import tenant_scope
+
 logger = logging.getLogger("front_desk.reminders")
 
 MAX_ATTEMPTS = 3
@@ -36,7 +39,7 @@ DUE_QUERY = f"""
 UPDATE appointments SET reminder_claimed_at = NOW()
 WHERE id IN (
     SELECT id FROM appointments
-    WHERE status = 'confirmed' AND reminder_sent_at IS NULL AND reminder_attempts < {MAX_ATTEMPTS}
+    WHERE tenant_id = $4 AND status = 'confirmed' AND reminder_sent_at IS NULL AND reminder_attempts < {MAX_ATTEMPTS}
       AND (reminder_claimed_at IS NULL OR reminder_claimed_at < NOW() - INTERVAL '{CLAIM_TIMEOUT_MINUTES} minutes')
       AND ((appt_date + appt_time::time) AT TIME ZONE $1) BETWEEN NOW() + INTERVAL '{MIN_NOTICE_HOURS} hours' AND NOW() + make_interval(hours => $2)
       AND created_at < NOW() - INTERVAL '{MIN_NOTICE_HOURS} hours'
@@ -95,13 +98,34 @@ class ReminderService:
     def __init__(self, pool: Any, sender: ReminderSender, clinic_name: str, timezone: str, lead_hours: float = 24.0) -> None:
         self._pool, self._sender, self._clinic, self._timezone, self._lead = pool, sender, clinic_name, timezone, lead_hours
 
-    async def run_once(self, limit: int = 20) -> dict[str, int]:
+    async def _claim_due(self, limit: int) -> list[tuple[Any, str]]:
         async with self._pool.acquire() as conn:
-            rows = await conn.fetch(DUE_QUERY, self._timezone, self._lead, limit)
+            tenants = await conn.fetch(
+                "SELECT DISTINCT tenant_id FROM appointments WHERE status='confirmed' AND reminder_sent_at IS NULL"
+                " AND appt_date BETWEEN CURRENT_DATE - 1 AND CURRENT_DATE + 9"
+            )
+        claimed: list[tuple[Any, str]] = []
+        for tenant in tenants:
+            if len(claimed) >= limit:
+                break
+            with tenant_scope(tenant["tenant_id"]):
+                try:
+                    profile = await current_profile()
+                except ProfileUnavailable:
+                    continue
+            async with self._pool.acquire() as conn:
+                rows = await conn.fetch(
+                    DUE_QUERY, profile.timezone or self._timezone, self._lead, limit - len(claimed), tenant["tenant_id"]
+                )
+            claimed += [(row, profile.clinic_name or self._clinic) for row in rows]
+        return claimed
+
+    async def run_once(self, limit: int = 20) -> dict[str, int]:
+        rows = await self._claim_due(limit)
         outcome = {"sent": 0, "failed": 0}
-        for row in rows:
+        for row, clinic_name in rows:
             when = datetime.strptime(f"{row['appt_date'].isoformat()} {row['appt_time']}", "%Y-%m-%d %H:%M")
-            body = reminder_text(self._clinic, row["patient_name"], row["service"], when)
+            body = reminder_text(clinic_name, row["patient_name"], row["service"], when)
             try:
                 await self._sender.send(row["patient_phone"], body)
             except Exception as exc:

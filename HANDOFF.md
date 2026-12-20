@@ -19,7 +19,7 @@ Read this section first. It is current as of 2026-12-16. The dated sections furt
 ### Where things stand
 - Built: booking, cancel (by booking ID or date+time, plus phone), reschedule, callbacks, phone number check, reminders (nothing is really sent by default), Google Calendar mirror with a Postgres source of truth, GPT-Live (WebSocket and WebRTC), clinic Workspace (Inbox, Appointments, Calls, Insights).
 - Last change asked for and built: Phase 1 and Phase 3 of the admin panel plan (the Workspace).
-- **Open question to the user, unanswered:** do Phase 2 next? Do not start it without a yes.
+- Phase 2 built (2026-12-16): per-clinic hours, breaks, closed dates, appointment length (30/45/60), services and prices, and a test box that books nothing. Rules live in `app/services/clinic_profile.py`; screen is `frontend/src/portal/ScheduleSettings.tsx`. A clinic that has saved nothing behaves as before; once saved, the pricing and hours text in the shared knowledge file is filtered out. Still shared by all clinics: Google calendar, the rest of the knowledge file. **Next: the user tests in the browser and by voice.** Nothing tried with the real model yet.
 
 ### Tests
 - `.venv/bin/python -m pytest -q`. On 2026-12-16 with Docker stopped: 219 passed, 17 skipped. The last full run with Docker running: 236 passed. Start Docker before trusting a change to any store.
@@ -38,8 +38,8 @@ Read this section first. It is current as of 2026-12-16. The dated sections furt
 - A live booking call after the latest fixes: only on-the-hour times offered, the phone number asked at most twice (say the country code for non-US numbers), a short spoken confirmation, and a real event on the calendar.
 
 ### Known problems and gaps
-- **The voice model can still say "booked" when nothing was booked.** It happened once, during a phone number rejection loop; the loop is fixed but the claim itself is not enforced by code. If it recurs, make the confirmation come from the system's tool result.
-- All clinics share one Google calendar, one set of opening hours and one knowledge base.
+- False "booked/cancelled/moved" claims are now caught by `app/services/claim_guard.py` (phrase matching, English). Chat and classic voice replace the reply; GPT-Live has already spoken, so it is told to correct itself. Limits: unusual wording can slip through, and after one real booking a second false claim of the same kind in that call is accepted. Not yet tried on a real call.
+- All clinics share one Google calendar and one knowledge base.
 - Staff cancel/move do not notify the patient. Staff actions are logged only, with no audit table. The calls list shows the first 50.
 - No consent is collected before texting. Real SMS also needs provider registration. Twilio sending is tested against a mock only.
 - Healthcare compliance (BAA/HIPAA) for GPT-Live is unconfirmed; use fake patients.
@@ -55,6 +55,87 @@ Read this section first. It is current as of 2026-12-16. The dated sections furt
 - `frontend/src/`: `portal/Workspace.tsx`, `api/workspace.ts`, `api/liveWebrtc.ts`
 
 ---
+
+## 0b. Promo video: paused, needs a rethink (2026-12-18)
+
+Everything is in `promo/`. The user listened to the build and rejected it. Start from their feedback, not from the current files.
+
+### What the user said about the current version
+- The narration (GPT-Live voices) still sounds AI-generated.
+- The vibrations (the buzz and glitch sound effects) feel bad.
+- The shown conversation between the receptionist and the patient is worse than before: stiff, scripted, and the patient voice rushes.
+- Earlier they also said the video looks AI-generated.
+- No final deliverable was accepted. `promo/output/` holds old or partial files; do not send them.
+
+### What exists and works
+- `promo/scene/` (`index.html`, `scene.css`, `scene2.js`, older `scene.js`): deterministic HTML scene engine driven by `window.renderAt(t)`. `scene2.js` is the newest, real-screen version. `promo/render.mjs --mode=h|v` screenshots frames with Chrome and pipes to ffmpeg.
+- `promo/build_audio.py`: script text (`CLIP_TEXT`), timeline, synthesised music and sound effects, mix to -14 LUFS. Writes `build/timeline_h.json`, `timeline_v.json`, SRTs and `audio_*.wav`.
+- `promo/voice/live_tts.py`: speaks each line through GPT-Live (`OPENAI_LIVE_MODEL`) by putting the exact words under an "# Opening" block in the session instructions while silence is streamed. Roles: narrator marin, receptionist coral, patient cedar. Clips are cached in `build/live_raw/` and trimmed into `build/clips/`. Run: `.venv/bin/python promo/voice/live_tts.py [clip ids]`.
+- `promo/capture_ui.mjs`: opens the real React front end (`npm run dev`, port 5173) with fake API answers and saves real screens to `promo/build/ui/` (chat steps, confirm card, Workspace tabs, settings page) plus `meta.json` with element positions. Includes a mocked `/chat/stream`.
+- `promo/REFERENCES_AND_STRATEGY.md`: research summary and what was changed because of it.
+- `promo/make_deliverables.py`: writes the script and shot list text and copies the SRTs.
+- Hard rules from the brief still apply: no HIPAA/BAA claims, no claim that texts are sent today, no claim of answering real phone lines, no logos or testimonials, fictional patients only, Friday December 18 at 10 AM, coral only for the claim-guard beat, at most 6 words per on-screen line, text 42 px or larger, -14 LUFS, peaks under -1 dBTP.
+
+### Why it likely failed (my read, not confirmed by the user)
+- The voice lines were written as marketing copy and spoken by a model told to read them. Real calls have hesitation, overlap, short replies and natural rhythm. A line-by-line read cannot sound like that.
+- The patient voice was sped up or slowed afterwards, which adds a processed sound.
+- The buzz, glitch and error sounds are synthesised tones, and they sound cheap.
+- The fake chat transcript uses short, tidy turns that read like a demo script.
+
+### Options to decide on next (the user has not chosen)
+1. Record the real thing: run a real GPT-Live call in the browser ("Live call (beta)") with a person playing the patient, screen-record it, and use that audio as is. Most believable, no extra API cost beyond the call.
+2. Real human narration: the user or a friend records the narrator; keep GPT-Live only for the receptionist (it is the product, so it is honest to show).
+3. No narration: music plus on-screen captions and the real UI, with the real receptionist voice only inside the demo.
+4. Keep generated voices but rewrite dialogue as natural speech and generate whole turns in one live session so the model reacts to the patient instead of reading.
+Recommended: 1 or 2 for the demo, with all synthesised sound effects removed or replaced by a quiet, soft UI click.
+
+### Status after the second 2026-12-18 session: two versions built, waiting for the user's ear
+New deliverables are in `promo/final/` (not `promo/output/`, which is still old and must not be sent):
+- A (voice): `AI_Front_Desk_master_16x9_A_voice.mp4` (74.5 s) and `AI_Front_Desk_cutdown_9x16_A_voice.mp4` (30.5 s).
+- B (silent, music, soft interface sounds, text on screen): `..._master_16x9_B_silent.mp4` (67.5 s) and `..._cutdown_9x16_B_silent.mp4` (28.6 s).
+- Each has a matching `.srt`; `AI_Front_Desk_script_and_notes.txt` has the script, timings, personas and claims check.
+
+How it is wired now:
+- `promo/script.py` holds everything about the words: `CLIP_TEXT`, a per-line acting direction (`CLIP_DIRECTION`), a character brief for each voice (`PERSONAS`), sync markers (`SPLITS`), fixed timings for version B (`FIXED_SECONDS`) and the on-screen text that replaces narration in B (`SILENT_TEXT`).
+- `promo/voice/live_tts.py` (run with the project `.venv`) speaks each line with its persona and direction, checks the transcript against the script, and caches by hash. Changing a persona or direction re-records that line.
+- `promo/build_audio.py` (run with `promo/.venv/bin/python`, which has scipy; the project `.venv` does not) builds four timelines (`timeline_{h,v}_{a,b}.json`), the SRTs and the audio. Music is a warm pad plus soft piano; UI sounds are ticks, pops, taps, a chime and a soft whoosh; speech ducks the music 12 dB. All four files measure -14.0 LUFS with true peak under -3 dBTP.
+- `promo/render.mjs --mode=h|v --ver=a|b --out=...` renders a video. `promo/make_deliverables.py` writes the text file and copies the SRTs.
+- Order to rebuild: `live_tts.py` (only if the script changed), `build_audio.py`, `make_deliverables.py`, then the four renders. Do not run `build_audio.py` while a render is running; it rewrites the audio files the render is reading.
+- Chat fixtures in `capture_ui.mjs` match the dialogue. To recapture: start Vite (`cd frontend && npm run dev -- --port 5173`), `node promo/capture_ui.mjs`, stop Vite.
+
+Decisions made without the user, flag them:
+- The claim-guard line is "Checks before saying booked", not "Never says booked unless it is", because `claim_guard.py` is phrase-based and its limits are listed above.
+- The visual glitch and shake animations were removed along with the buzz sounds.
+- "24/7" was dropped from the sub-line (it broke the 6-word limit).
+- The old `promo/output/` files and the old synthetic voice clips (`promo/build/archive_v1/`) are kept but unused.
+
+Not verified: how any of it sounds. Voices were checked by transcript, pace (syllables per second, no clip sped up) and loudness only. The user must listen before anyone calls it natural.
+
+### Third build: narrator-only explainer (2026-12-18, after the user liked the voice version)
+The user asked for the two-person dialogue to be replaced by one narrator with a hook, the why-it-is-good-for-clinics, a calendar scene with small improvements, more hooks, the roadmap told properly at the end, and better sound engineering. Deliverables are in `promo/final_explainer/` (the turn-2 files in `promo/final/` are untouched and still valid):
+- `AI_Front_Desk_master_16x9_explainer.mp4` (68.4 s) and `AI_Front_Desk_cutdown_9x16_explainer.mp4` (32.1 s), each with a matching `.srt`, plus `AI_Front_Desk_script_and_notes.txt` (script, scene times, audio measurements, claims check).
+- Voice only. The silent version B was not rebuilt for this structure; say so if the user wants it.
+- Follow-up the same day: the user said the video leaned too much on chat when the product is a voice agent. The demo is now a voice call (a drawn call panel with a ringing then live state, a waveform that moves only when someone speaks, live transcript, and the real captured confirm card), with a short "Chat works too" beat after the calendar and the braces moment also shown as a call. Master is now 72.0 s, cutdown 32.5 s. Re-recorded clips: m_meet, m_demo, v_meet, plus new m_chat. The call is a drawn illustration because the real app shows no call screen.
+- Wiring: `promo/script.py` is now narrator-only (role "N", 18 clips, markers for sync). `promo/build_audio.py` builds `timeline_{h,v}_c.json`, SRTs and stereo audio with the full engineering chain and writes `audio_report_{h,v}_c.json` and `spectrum_{h,v}_c.png`. `promo/scene/scene3.js` is the scene file (index.html points at it; scene2.js is the old one). Render with `node render.mjs --mode=h|v --ver=c --out=...`. `make_deliverables.py` now writes the notes into `final_explainer/`. Old versions are in `promo/archive_v2/`.
+- Measured: both MP4s are -14.0 LUFS, true peak -1.4 and -1.5 dBTP, 30 fps, 1920x1080 and 1080x1920, yuv420p limited-range BT.709. Caption lines are 6 words or fewer, no overlaps. Voice clips were matched to the script by transcript.
+- Decisions to flag: roadmap items "Health and usage view" and "Staff action log" are labelled Exploring and spoken as "we're exploring" (unconfirmed by the user); "Every call answered." could be read as phone calls (the phone card says Planned and the voice says not live yet); the claim-guard line stays "checks itself before saying booked".
+- The skill `saas-product-demo-video` was installed at the user's request but is Remotion and music-led, so only its craft rules were applied (see REFERENCES_AND_STRATEGY.md). The linked Medium article returned HTTP 403 and was not read.
+- Not verified: how it sounds. Ask the user to listen with sound on.
+
+### Open items
+- End-card link or email is still `[PLACEHOLDER: link or email]` (set via `--contact=...` on render).
+- Roadmap cards "Platform health and usage view" and "Staff action audit log" are still unconfirmed by the user.
+- Stop the Vite dev server when done (the one started this session has been stopped).
+
+---
+
+### Fourth build: voice-first, faster (2026-12-18)
+- Output in `promo/final_voice/` (master 60.8 s, cutdown 30.1 s, with .srt and notes). Build scripts: `promo/build_audio_d.py` (ver "d"), `promo/scene/scene4.js`. Chat scene removed; faster narration (about 3.2 words/s: brisk brief plus 10% atempo on narrator clips); ring-and-missed-call sound hook; receptionist greeting at pickup. Earlier builds archived in `promo/archive_v3/`.
+- Nobody has listened yet. Open: end-card link, tagline, "Exploring" roadmap labels, drawn call window.
+
+### Fifth build: soft narrator, no AI voice, new sound (2026-12-18)
+- Output in `promo/final_voice_soft/` (master 63.5 s, cutdown 28.8 s). Scripts: `promo/build_audio_e.py` (ver "e"), `scene/scene4.js`. The user rejected build four's AI receptionist voice and its sound; build five uses only the softer narrator, pause tightening plus 5% tempo, and about 20 musical sound moments in place of 65. Build four kept in `promo/final_voice/`, its scripts in `promo/archive_v3/`.
+- Nobody has listened yet.
 
 ## 1. Developer Profile & Mentorship Style
 

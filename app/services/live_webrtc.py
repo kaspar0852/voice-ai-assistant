@@ -11,6 +11,8 @@ import httpx
 
 from app.config import Settings
 from app.services import call_log
+from app.services.clinic_profile import current_profile_or_none, live_facts
+from app.services.tenant_context import tenant_scope
 from app.services.live_actions import ActionGate, GateOutcome
 from app.services.live_client import (
     LIVE_URL,
@@ -20,7 +22,7 @@ from app.services.live_client import (
     connect_live_sideband,
 )
 from app.services.live_prompts import build_live_instructions
-from app.tools.definitions import TOOLS
+from app.tools.definitions import TOOLS, tools_for
 
 logger = logging.getLogger("front_desk.live")
 UTTERANCE_QUIET_SECONDS = 1.0
@@ -40,6 +42,7 @@ class SidebandCall:
         self.last_transcript_at = self.started_at
         self.utterance: list[str] = []
         self.assistant_parts: list[str] = []
+        self.claim_corrected = False
         self.last_delta_at: float | None = None
         self.seen_events: set[str] = set()
         self.seen_calls: set[str] = set()
@@ -89,6 +92,7 @@ class SidebandCall:
                 self.last_transcript_at = self.clock()
                 if event.get("delta"):
                     self.assistant_parts.append(event["delta"])
+                    await self._correct_false_claim()
             elif kind == "session.delegation.created":
                 self.delegations[(event.get("delegation") or {}).get("id", "")] = self.clock()
             elif kind == "response.event":
@@ -129,7 +133,16 @@ class SidebandCall:
         await self.apply_outcome(outcome)
         return outcome is not None
 
+    async def _correct_false_claim(self) -> None:
+        if self.claim_corrected:
+            return
+        outcome = await self.gate.check_spoken("".join(self.assistant_parts))
+        if outcome is not None:
+            self.claim_corrected = True
+            await self.apply_outcome(outcome)
+
     async def _flush_assistant(self) -> None:
+        self.claim_corrected = False
         text, self.assistant_parts = "".join(self.assistant_parts).strip(), []
         if text:
             await call_log.record_message(self.gate.conversation_id, "live", "assistant", text, self.tenant_id)
@@ -186,13 +199,15 @@ class LiveWebRtcService:
             raise LiveUnavailable("capacity")
         cfg = self._cfg
         voice_id = custom_voice_id or cfg.openai_live_custom_voice_id
+        with tenant_scope(tenant_id):
+            profile = await current_profile_or_none()
         session = build_session_config(
             model=cfg.openai_live_model,
-            instructions=build_live_instructions(clinic_name, speak_first=cfg.live_speak_first, clinic_facts=self._clinic_facts),
+            instructions=build_live_instructions(clinic_name, speak_first=cfg.live_speak_first, clinic_facts=live_facts(profile, self._clinic_facts)),
             voice={"id": voice_id} if voice_id else cfg.openai_live_voice,
             delegate_model=cfg.openai_live_delegate_model,
-            backend_instructions=self._agent.build_instructions(voice_mode=True, clinic_name=clinic_name, clinic_timezone=clinic_timezone),
-            tools=TOOLS,
+            backend_instructions=self._agent.build_instructions(voice_mode=True, clinic_name=clinic_name, clinic_timezone=clinic_timezone, profile=profile),
+            tools=tools_for(profile.service_ids) if profile and profile.configured else TOOLS,
             webrtc=True,
         )
         try:

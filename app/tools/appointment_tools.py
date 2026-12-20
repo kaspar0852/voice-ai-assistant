@@ -3,18 +3,9 @@ from datetime import date as dt_date
 from typing import Any
 from uuid import uuid4
 
+from app.services.clinic_profile import current_profile, overlaps, to_minutes
 from app.services.tenant_context import get_current_tenant_id
 
-
-CLINIC_SLOTS = [
-    "09:00",
-    "10:00",
-    "11:00",
-    "13:00",
-    "14:00",
-    "15:00",
-    "16:00",
-]
 
 DEFAULT_MOCK_BOOKINGS: list[dict[str, str]] = [
     {
@@ -55,6 +46,17 @@ def staff_row(row: Any) -> dict[str, Any]:
 NO_SLOT_MATCH = "No booking was found for that phone number at that date and time."
 
 
+def busy_intervals(rows: Any) -> list[tuple[int, int]]:
+    return [(to_minutes(time), to_minutes(time) + int(minutes or 60)) for time, minutes in rows]
+
+
+DAY_LOCK = "SELECT pg_advisory_xact_lock(hashtextextended($1, 0));"
+
+
+def day_lock_key(tenant_id: str, date: str) -> str:
+    return f"appointments:{tenant_id}:{date}"
+
+
 def _normalize_phone(phone: str) -> str:
     return "".join(ch for ch in phone if ch.isdigit())
 
@@ -90,41 +92,20 @@ class ScheduleStore:
         }
         self._cancelled_by_tenant = {"default": {}}
 
-    def _open_slots_for_date(
-        self, date_str: str, bookings: dict[tuple[str, str], dict[str, str]]
-    ) -> list[str]:
-        return [slot for slot in CLINIC_SLOTS if (date_str, slot) not in bookings]
-
-    def _evaluate_slot(
-        self,
-        date_str: str,
-        time: str,
-        bookings: dict[tuple[str, str], dict[str, str]],
-    ) -> tuple[bool, list[str], str | None]:
-        parsed_date = dt_date.fromisoformat(date_str)
-        if parsed_date.weekday() == 6:
-            return False, [], "The clinic is closed on Sundays."
-
-        open_slots = self._open_slots_for_date(date_str, bookings)
-        if time not in CLINIC_SLOTS:
-            return (
-                False,
-                open_slots,
-                f"Requested time '{time}' is outside standard clinic slots.",
-            )
-
-        if (date_str, time) in bookings:
-            return False, open_slots, "Requested slot is already booked."
-
-        return True, [], None
+    @staticmethod
+    def _busy(date_str: str, bookings: dict[tuple[str, str], dict[str, Any]]) -> list[tuple[int, int]]:
+        return busy_intervals(
+            (slot, record.get("duration_minutes")) for (day, slot), record in bookings.items() if day == date_str
+        )
 
     async def check_availability(
         self, date: str, time: str, service: str
     ) -> dict[str, Any]:
         """Check whether a requested appointment slot is open."""
+        profile = await current_profile()
         async with self._lock:
             bookings, _ = self._tenant_state()
-            is_available, alternatives, reason = self._evaluate_slot(date, time, bookings)
+            is_available, alternatives, reason = profile.evaluate(date, time, self._busy(date, bookings))
             return {
                 "available": is_available,
                 "date": date,
@@ -141,10 +122,14 @@ class ScheduleStore:
         service: str,
         patient_name: str,
         patient_phone: str,
+        restore_minutes: int | None = None,
     ) -> dict[str, Any]:
         """Atomically verify slot availability and create a booking."""
+        profile = await current_profile()
+        minutes = restore_minutes or profile.slot_minutes
         async with self._lock:
             bookings, _ = self._tenant_state()
+            busy = self._busy(date, bookings)
             existing = bookings.get((date, time))
             if existing is not None:
                 same_patient = (
@@ -161,16 +146,19 @@ class ScheduleStore:
                 return {
                     "booked": False,
                     "error": "Slot is no longer available.",
-                    "alternatives": self._open_slots_for_date(date, bookings),
+                    "alternatives": profile.open_slots(date, busy),
                 }
 
-            is_available, alternatives, reason = self._evaluate_slot(date, time, bookings)
-            if not is_available:
-                return {
-                    "booked": False,
-                    "error": reason,
-                    "alternatives": alternatives,
-                }
+            if restore_minutes is None:
+                is_available, alternatives, reason = profile.evaluate(date, time, busy)
+                if not is_available:
+                    return {
+                        "booked": False,
+                        "error": reason,
+                        "alternatives": alternatives,
+                    }
+            elif overlaps(to_minutes(time), minutes, busy):
+                return {"booked": False, "error": "Requested slot is already booked.", "alternatives": profile.open_slots(date, busy)}
 
             record = {
                 "booking_id": f"BSD-{uuid4().hex[:8].upper()}",
@@ -179,6 +167,7 @@ class ScheduleStore:
                 "service": service,
                 "patient_name": patient_name,
                 "patient_phone": patient_phone,
+                "duration_minutes": minutes,
             }
             bookings[(date, time)] = record
             return {
@@ -297,36 +286,41 @@ class PostgresScheduleStore:
             "service": row["service"],
             "patient_name": row["patient_name"],
             "patient_phone": row["patient_phone"],
+            "duration_minutes": row["duration_minutes"],
         }
+
+    @staticmethod
+    async def _day_busy(conn: Any, tenant_id: str, date: str) -> list[tuple[int, int]]:
+        rows = await conn.fetch(
+            "SELECT appt_time, duration_minutes FROM appointments WHERE tenant_id=$1 AND appt_date=$2 AND status='confirmed'",
+            tenant_id, dt_date.fromisoformat(date),
+        )
+        return busy_intervals((row["appt_time"], row["duration_minutes"]) for row in rows)
 
     async def check_availability(self, date: str, time: str, service: str) -> dict[str, Any]:
         tenant_id = get_current_tenant_id()
+        profile = await current_profile()
         async with self._pool.acquire() as conn:
-            rows = await conn.fetch(
-                "SELECT appt_time FROM appointments WHERE tenant_id=$1 AND appt_date=$2 AND status='confirmed'",
-                tenant_id, dt_date.fromisoformat(date),
-            )
-        booked = {row["appt_time"] for row in rows}
-        is_available, alternatives, reason = ScheduleStore()._evaluate_slot(
-            date, time, {(date, slot): {} for slot in booked}
-        )
+            busy = await self._day_busy(conn, tenant_id, date)
+        is_available, alternatives, reason = profile.evaluate(date, time, busy)
         return {"available": is_available, "date": date, "time": time, "service": service,
                 "alternatives": alternatives, "reason": reason}
 
     async def book_appointment(
-        self, date: str, time: str, service: str, patient_name: str, patient_phone: str
+        self, date: str, time: str, service: str, patient_name: str, patient_phone: str,
+        restore_minutes: int | None = None,
     ) -> dict[str, Any]:
         tenant_id = get_current_tenant_id()
+        profile = await current_profile()
+        minutes = restore_minutes or profile.slot_minutes
         async with self._pool.acquire() as conn:
             async with conn.transaction():
-                await conn.execute(
-                    "SELECT pg_advisory_xact_lock(hashtextextended($1, 0));",
-                    f"appointment:{tenant_id}:{date}:{time}",
-                )
+                await conn.execute(DAY_LOCK, day_lock_key(tenant_id, date))
                 existing = await conn.fetchrow(
                     "SELECT * FROM appointments WHERE tenant_id=$1 AND appt_date=$2 AND appt_time=$3 AND status='confirmed' FOR UPDATE",
                     tenant_id, dt_date.fromisoformat(date), time,
                 )
+                busy = await self._day_busy(conn, tenant_id, date)
                 if existing:
                     same_patient = (
                         _normalize_phone(existing["patient_phone"]) == _normalize_phone(patient_phone)
@@ -334,22 +328,20 @@ class PostgresScheduleStore:
                     )
                     if same_patient:
                         return {"booked": True, "idempotent_replay": True, **self._record(existing)}
-                    slots = await conn.fetch(
-                        "SELECT appt_time FROM appointments WHERE tenant_id=$1 AND appt_date=$2 AND status='confirmed'",
-                        tenant_id, dt_date.fromisoformat(date),
-                    )
-                    occupied = {r["appt_time"] for r in slots}
                     return {"booked": False, "error": "Slot is no longer available.",
-                            "alternatives": [s for s in CLINIC_SLOTS if s not in occupied]}
-                allowed, alternatives, reason = ScheduleStore()._evaluate_slot(date, time, {})
-                if not allowed:
-                    return {"booked": False, "error": reason, "alternatives": alternatives}
+                            "alternatives": profile.open_slots(date, busy)}
+                if restore_minutes is None:
+                    allowed, alternatives, reason = profile.evaluate(date, time, busy)
+                    if not allowed:
+                        return {"booked": False, "error": reason, "alternatives": alternatives}
+                elif overlaps(to_minutes(time), minutes, busy):
+                    return {"booked": False, "error": "Requested slot is already booked.", "alternatives": profile.open_slots(date, busy)}
                 booking_id = f"BSD-{uuid4().hex[:8].upper()}"
                 row = await conn.fetchrow(
                     """INSERT INTO appointments
-                       (tenant_id, booking_id, appt_date, appt_time, service, patient_name, patient_phone)
-                       VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *""",
-                    tenant_id, booking_id, dt_date.fromisoformat(date), time, service, patient_name, patient_phone,
+                       (tenant_id, booking_id, appt_date, appt_time, service, patient_name, patient_phone, duration_minutes)
+                       VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *""",
+                    tenant_id, booking_id, dt_date.fromisoformat(date), time, service, patient_name, patient_phone, minutes,
                 )
                 return {"booked": True, "idempotent_replay": False, **self._record(row)}
 
@@ -448,7 +440,7 @@ async def reschedule_appointment(
     """Move a booking: confirm the new slot is open, release the old one, book the new one, and roll back if that fails."""
     probe = await schedule_store.check_availability(new_date, new_time, "checkup")
     if not probe.get("available"):
-        return {"rescheduled": False, "error": probe.get("error", "That new time is not available."),
+        return {"rescheduled": False, "error": probe.get("reason") or "That new time is not available.",
                 "alternatives": probe.get("alternatives", [])}
     old = await schedule_store.cancel_appointment(patient_phone=patient_phone, booking_id=booking_id, date=date, time=time)
     if not old.get("cancelled"):
@@ -461,6 +453,7 @@ async def reschedule_appointment(
         await schedule_store.book_appointment(
             date=old["date"], time=old["time"], service=old["service"],
             patient_name=old["patient_name"], patient_phone=patient_phone,
+            restore_minutes=old.get("duration_minutes") or 60,
         )
         return {"rescheduled": False, "error": booked.get("error", "The new time was just taken."),
                 "alternatives": booked.get("alternatives", []), "original_kept": True}

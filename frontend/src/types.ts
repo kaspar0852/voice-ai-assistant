@@ -51,7 +51,17 @@ export interface UserProfile {
   is_active?: boolean;
 }
 
+export type Weekday = "mon" | "tue" | "wed" | "thu" | "fri" | "sat" | "sun";
+
+export interface ScheduleConfig {
+  slot_minutes: 30 | 45 | 60;
+  weekly: Record<Weekday, { start: string; end: string }[]>;
+  closed_dates: { date: string; name: string }[];
+  services: { id: string; name: string; price: string }[];
+}
+
 export interface ClinicSettings {
+  schedule_config?: ScheduleConfig | null;
   tenant_id: string;
   clinic_name: string;
   timezone: string;

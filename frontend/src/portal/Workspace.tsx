@@ -4,15 +4,15 @@ import { ArrowLeft, CalendarDays, CheckCircle2, Inbox as InboxIcon, MessageSquar
 import { PortalHeader } from "./AdminConsole";
 import {
   cancelAppointment, deleteConversation, fetchAppointments, fetchConversation, fetchConversations, fetchInbox,
-  fetchInsights, finishCallback, rescheduleAppointment,
+  fetchInsights, fetchSchedule, finishCallback, rescheduleAppointment,
   type Appointment, type ConversationDetail, type ConversationSummary, type Inbox, type Insights,
 } from "../api/workspace";
 import type { ClinicSettings } from "../types";
 
 type Tab = "inbox" | "appointments" | "calls" | "insights";
 
-const SLOT_TIMES = ["09:00", "10:00", "11:00", "13:00", "14:00", "15:00", "16:00"];
 const SERVICE_NAMES: Record<string, string> = { teeth_cleaning: "Teeth cleaning", checkup: "Checkup", whitening: "Whitening", filling: "Filling" };
+const serviceName = (names: Record<string, string>, id: string) => names[id] ?? SERVICE_NAMES[id] ?? id.replace(/_/g, " ");
 const OUTCOME_LABELS: Record<string, string> = { booked: "Booked", rescheduled: "Rescheduled", cancelled: "Cancelled", callback: "Callback" };
 const CHANNEL_LABELS: Record<string, string> = { live: "Voice call", voice: "Voice (classic)", chat: "Chat" };
 
@@ -30,6 +30,7 @@ export function Workspace({ token, email, role, clinic, onBack, onOpenSettings, 
   const isAdmin = role === "clinic_admin";
   const [tab, setTab] = useState<Tab>("inbox");
   const [inboxCount, setInboxCount] = useState(0);
+  const serviceNames: Record<string, string> = Object.fromEntries((clinic.schedule_config?.services ?? []).map((item) => [item.id, item.name]));
 
   const tabs: { key: Tab; label: string; icon: ReactElement; adminOnly?: boolean }[] = [
     { key: "inbox", label: "Today's inbox", icon: <InboxIcon size={16} /> },
@@ -54,15 +55,15 @@ export function Workspace({ token, email, role, clinic, onBack, onOpenSettings, 
             {item.icon}{item.label}{item.key === "inbox" && inboxCount > 0 && <span className="tab-badge">{inboxCount}</span>}
           </button>)}
       </nav>
-      {tab === "inbox" && <InboxTab token={token} onCount={setInboxCount} onOpenAppointments={() => setTab("appointments")} />}
-      {tab === "appointments" && <AppointmentsTab token={token} />}
+      {tab === "inbox" && <InboxTab token={token} serviceNames={serviceNames} onCount={setInboxCount} onOpenAppointments={() => setTab("appointments")} />}
+      {tab === "appointments" && <AppointmentsTab token={token} serviceNames={serviceNames} />}
       {tab === "calls" && isAdmin && <CallsTab token={token} />}
       {tab === "insights" && isAdmin && <InsightsTab token={token} />}
     </main>
   </div>;
 }
 
-function InboxTab({ token, onCount, onOpenAppointments }: { token: string; onCount: (n: number) => void; onOpenAppointments: () => void }) {
+function InboxTab({ token, serviceNames, onCount, onOpenAppointments }: { token: string; serviceNames: Record<string, string>; onCount: (n: number) => void; onOpenAppointments: () => void }) {
   const [inbox, setInbox] = useState<Inbox | null>(null);
   const [error, setError] = useState("");
   const [busyId, setBusyId] = useState<number | null>(null);
@@ -109,7 +110,7 @@ function InboxTab({ token, onCount, onOpenAppointments }: { token: string; onCou
         <div className="section-title"><div><h2><TriangleAlert size={17} />Calendar clashes</h2><p>These bookings overlap something on the clinic calendar. Call the patient, then move or cancel the booking.</p></div><Button appearance="subtle" onClick={onOpenAppointments}>Open appointments</Button></div>
         {inbox.conflicts.length === 0 ? <p className="empty-note"><CheckCircle2 size={14} /> No clashes.</p> :
           <ul className="work-list">{inbox.conflicts.map((item) => <li key={item.booking_id} className="urgent">
-            <div className="work-main"><strong>{item.patient_name}</strong><span>{SERVICE_NAMES[item.service] ?? item.service}, {prettyDate(item.date)} at {prettyTime(item.time)}</span><small>{item.booking_id}</small></div>
+            <div className="work-main"><strong>{item.patient_name}</strong><span>{serviceName(serviceNames, item.service)}, {prettyDate(item.date)} at {prettyTime(item.time)}</span><small>{item.booking_id}</small></div>
             <a className="call-link" href={`tel:${item.patient_phone}`}><Phone size={14} />{item.patient_phone}</a>
           </li>)}</ul>}
         {inbox.pending_sync > 0 && <p className="empty-note">{inbox.pending_sync} booking{inbox.pending_sync === 1 ? " is" : "s are"} waiting to reach the calendar and will retry automatically.</p>}
@@ -118,7 +119,7 @@ function InboxTab({ token, onCount, onOpenAppointments }: { token: string; onCou
   </div>;
 }
 
-function AppointmentsTab({ token }: { token: string }) {
+function AppointmentsTab({ token, serviceNames }: { token: string; serviceNames: Record<string, string> }) {
   const [from, setFrom] = useState(isoToday());
   const [to, setTo] = useState(isoPlus(14));
   const [query, setQuery] = useState("");
@@ -129,7 +130,9 @@ function AppointmentsTab({ token }: { token: string }) {
   const [cancelTarget, setCancelTarget] = useState<Appointment | null>(null);
   const [moveTarget, setMoveTarget] = useState<Appointment | null>(null);
   const [moveDate, setMoveDate] = useState(isoPlus(1));
-  const [moveTime, setMoveTime] = useState(SLOT_TIMES[1]);
+  const [moveTime, setMoveTime] = useState("");
+  const [slots, setSlots] = useState<string[]>([]);
+  const [closedReason, setClosedReason] = useState("");
   const [busy, setBusy] = useState(false);
 
   const load = useCallback(async () => {
@@ -141,6 +144,18 @@ function AppointmentsTab({ token }: { token: string }) {
 
   useEffect(() => { const timer = window.setTimeout(() => void load(), 250); return () => window.clearTimeout(timer); }, [load]);
 
+  useEffect(() => {
+    if (!moveTarget || !moveDate) return;
+    let current = true;
+    fetchSchedule(token, moveDate).then((result) => {
+      if (!current) return;
+      const next = result.slots ?? [];
+      setSlots(next); setClosedReason(result.closed_reason ?? "");
+      setMoveTime((time) => next.includes(time) ? time : next[0] ?? "");
+    }).catch((e) => setError((e as Error).message));
+    return () => { current = false; };
+  }, [token, moveTarget, moveDate]);
+
   const doCancel = async () => {
     if (!cancelTarget) return;
     setBusy(true);
@@ -150,7 +165,7 @@ function AppointmentsTab({ token }: { token: string }) {
   };
 
   const doMove = async () => {
-    if (!moveTarget) return;
+    if (!moveTarget || !moveTime) return;
     setBusy(true);
     try {
       await rescheduleAppointment(token, moveTarget.booking_id, moveDate, moveTime);
@@ -175,18 +190,18 @@ function AppointmentsTab({ token }: { token: string }) {
         <tbody>{rows.map((row) => <tr key={row.booking_id} className={row.status === "cancelled" ? "row-muted" : ""}>
           <td>{prettyDate(row.date)}</td><td>{prettyTime(row.time)}</td><td><strong>{row.patient_name}</strong></td>
           <td><a className="call-link" href={`tel:${row.patient_phone}`}>{row.patient_phone}</a></td>
-          <td>{SERVICE_NAMES[row.service] ?? row.service}</td>
+          <td>{serviceName(serviceNames, row.service)}</td>
           <td>{row.status === "cancelled" ? <span className="pill">Cancelled</span> : row.sync_status === "conflict" ? <span className="pill pill-warn">Clash</span> : row.sync_status === "synced" ? <span className="pill pill-ok">Confirmed</span> : <span className="pill pill-wait">Reserved</span>}</td>
           <td className="row-actions">{row.status === "confirmed" && <>
             <Button appearance="subtle" size="small" onClick={() => { setMoveTarget(row); setMoveDate(row.date); setMoveTime(row.time); }}>Move</Button>
             <Button appearance="subtle" size="small" onClick={() => setCancelTarget(row)}>Cancel</Button></>}</td>
         </tr>)}</tbody></table></div>}
     {cancelTarget && <Dialog title={`Cancel ${cancelTarget.patient_name}'s appointment?`} confirmLabel="Cancel appointment" danger busy={busy} onConfirm={() => void doCancel()} onClose={() => setCancelTarget(null)}>
-      <p>{SERVICE_NAMES[cancelTarget.service] ?? cancelTarget.service} on {prettyDate(cancelTarget.date)} at {prettyTime(cancelTarget.time)}. The time becomes available again. This does not contact the patient, so call them if needed.</p></Dialog>}
+      <p>{serviceName(serviceNames, cancelTarget.service)} on {prettyDate(cancelTarget.date)} at {prettyTime(cancelTarget.time)}. The time becomes available again. This does not contact the patient, so call them if needed.</p></Dialog>}
     {moveTarget && <Dialog title={`Move ${moveTarget.patient_name}`} confirmLabel="Move appointment" busy={busy} onConfirm={() => void doMove()} onClose={() => setMoveTarget(null)}>
       <div className="move-fields"><label>New date<input type="date" value={moveDate} min={isoToday()} onChange={(e) => setMoveDate(e.target.value)} /></label>
-        <label>New time<select value={moveTime} onChange={(e) => setMoveTime(e.target.value)}>{SLOT_TIMES.map((slot) => <option key={slot} value={slot}>{prettyTime(slot)}</option>)}</select></label></div>
-      <p>The old time is released only if the new one is free.</p></Dialog>}
+        <label>New time<select value={moveTime} onChange={(e) => setMoveTime(e.target.value)}>{slots.map((slot) => <option key={slot} value={slot}>{prettyTime(slot)}</option>)}</select></label></div>
+      <p>{closedReason || "The old time is released only if the new one is free."}</p></Dialog>}
   </Card>;
 }
 

@@ -18,6 +18,7 @@ CREATE TABLE IF NOT EXISTS appointments (
     reminder_claimed_at TIMESTAMPTZ,
     reminder_sent_at TIMESTAMPTZ,
     reminder_attempts INT NOT NULL DEFAULT 0,
+    duration_minutes INT NOT NULL DEFAULT 60,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     UNIQUE (tenant_id, booking_id)
 );
