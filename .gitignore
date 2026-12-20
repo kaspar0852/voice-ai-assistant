@@ -25,3 +25,5 @@ reports/**/*.mp3
 *.log
 graphify-out/
 .claude/settings.local.json
+
+promo/
