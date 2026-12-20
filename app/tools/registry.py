@@ -2,7 +2,7 @@ import json
 import logging
 from dataclasses import dataclass
 from datetime import date as dt_date
-from typing import Any, Awaitable, Callable, Literal
+from typing import Any, Awaitable, Callable
 
 from pydantic import BaseModel, ValidationError, field_validator, model_validator
 
@@ -12,7 +12,8 @@ from app.tools.appointment_tools import (
     reschedule_appointment,
     check_availability,
 )
-from app.services import call_log
+from app.services import call_log, claim_guard
+from app.services.clinic_profile import ProfileUnavailable, current_profile
 from app.services.callbacks import request_callback
 from app.services.phone import validate_phone
 from app.tools.knowledge_tools import search_clinic_knowledge
@@ -30,7 +31,7 @@ class SlotInputBase(BaseModel):
 
     date: dt_date
     time: str
-    service: Literal["teeth_cleaning", "checkup", "whitening", "filling"]
+    service: str
 
     @field_validator("time")
     @classmethod
@@ -298,14 +299,54 @@ def validate_tool_arguments(
     return kwargs, None
 
 
+async def booking_problem(name: str, kwargs: dict[str, Any]) -> str | None:
+    if name not in ("check_availability", "book_appointment", "reschedule_appointment"):
+        return None
+    try:
+        profile = await current_profile()
+    except ProfileUnavailable as exc:
+        return json.dumps({"error": str(exc)})
+    service = kwargs.get("service")
+    if service is not None and service not in profile.service_ids:
+        return json.dumps({"error": f"The clinic does not offer '{service}'.", "services": profile.service_ids})
+    if name == "check_availability":
+        return None
+    date = kwargs.get("new_date") or kwargs.get("date")
+    time = kwargs.get("new_time") or kwargs.get("time")
+    closed = profile.closed_reason(date)
+    if closed:
+        return json.dumps({"error": closed})
+    if time not in profile.slots_for(date):
+        return json.dumps({"error": f"'{time}' is not one of the clinic's appointment times.", "times_that_day": profile.slots_for(date)})
+    return None
+
+
+def _simulated_result(name: str, kwargs: dict[str, Any]) -> dict[str, Any]:
+    result = {**kwargs, "simulated": True}
+    if name == "reschedule_appointment":
+        result.update(rescheduled=True, date=kwargs.get("new_date"), time=kwargs.get("new_time"))
+    else:
+        flag = {"book_appointment": "booked", "cancel_appointment": "cancelled", "request_callback": "saved"}[name]
+        result[flag] = True
+    return result
+
+
 async def execute_validated_tool(name: str, kwargs: dict[str, Any]) -> str:
     """Execute a registered tool with pre-validated kwargs and return JSON output."""
     spec = TOOL_REGISTRY.get(name)
     if spec is None:
         return json.dumps({"error": f"Unknown tool: '{name}'"})
 
+    problem = await booking_problem(name, kwargs)
+    if problem is not None:
+        return problem
     try:
-        result = await spec.handler(**kwargs)
+        if not spec.read_only and call_log.is_test_conversation(call_log.current_conversation_id()):
+            result = _simulated_result(name, kwargs)
+        else:
+            result = await spec.handler(**kwargs)
+    except ProfileUnavailable as exc:
+        return json.dumps({"error": str(exc)})
     except Exception:
         logger.exception(json.dumps({"event": "tool_crashed", "tool": name}))
         return json.dumps({"error": "Tool execution failed due to an internal error."})
@@ -315,6 +356,7 @@ async def execute_validated_tool(name: str, kwargs: dict[str, Any]) -> str:
         "outcome": result.get(outcome) if outcome else None,
         "error": str(result.get("error", ""))[:120] or None,
     }))
+    claim_guard.record_result(result)
     await call_log.note_tool_result(name, result)
     return json.dumps(result)
 

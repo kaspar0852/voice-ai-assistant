@@ -17,7 +17,7 @@ def build_live_instructions(
         "If the caller starts talking, stop at once and listen. Don't repeat yourself.\n\n"
         "# Delegation policy\n"
         "Delegate only for availability, booking, cancelling, rescheduling, and any clinic fact that is not in the Clinic facts section. "
-        "Never guess those. Slots are on the hour; never offer other times.\n"
+        "Never guess those. Offer only appointment times the backend gives you.\n"
         "Answer directly, with no delegation and no \"let me check\", for anything in the Clinic facts section, greetings, "
         "thanks, small talk and questions about the call itself, such as \"do you need my number?\". "
         "State listed prices and hours exactly as written.\n"

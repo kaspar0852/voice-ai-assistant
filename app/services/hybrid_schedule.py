@@ -11,13 +11,15 @@ from typing import Any
 import asyncpg
 
 from app.services.calendar_schedule import GoogleCalendarScheduleStore, identifiers
+from app.services.clinic_profile import ProfileUnavailable, current_profile, overlaps, to_minutes
 from app.services.google_calendar import CalendarUnavailable
-from app.tools.appointment_tools import NO_SLOT_MATCH, staff_row
+from app.tools.appointment_tools import DAY_LOCK, NO_SLOT_MATCH, busy_intervals, day_lock_key, staff_row
 from app.services.tenant_context import get_current_tenant_id, tenant_scope
 
 logger = logging.getLogger("front_desk.schedule")
 
 MIGRATION = (
+    "ALTER TABLE appointments ADD COLUMN IF NOT EXISTS duration_minutes INT NOT NULL DEFAULT 60",
     "ALTER TABLE appointments ADD COLUMN IF NOT EXISTS sync_status TEXT NOT NULL DEFAULT 'synced'",
     "ALTER TABLE appointments ADD COLUMN IF NOT EXISTS google_event_id TEXT",
     "ALTER TABLE appointments ADD COLUMN IF NOT EXISTS sync_attempts INT NOT NULL DEFAULT 0",
@@ -38,6 +40,7 @@ def _public(row: Any) -> dict[str, str]:
     return {
         "booking_id": row["booking_id"], "date": row["appt_date"].isoformat(), "time": row["appt_time"],
         "service": row["service"], "patient_name": row["patient_name"], "patient_phone": row["patient_phone"],
+        "duration_minutes": row["duration_minutes"],
     }
 
 
@@ -49,65 +52,87 @@ class HybridScheduleStore:
         self._calendar = calendar
         self._callbacks = callbacks
 
-    async def _local_busy(self, conn: Any, tenant_id: str, day: dt_date) -> set[str]:
+    async def _local_busy(self, conn: Any, tenant_id: str, day: dt_date) -> list[tuple[int, int]]:
         rows = await conn.fetch(
-            "SELECT appt_time FROM appointments WHERE tenant_id=$1 AND appt_date=$2 AND status='confirmed'", tenant_id, day
+            "SELECT appt_time, duration_minutes FROM appointments WHERE tenant_id=$1 AND appt_date=$2 AND status='confirmed'",
+            tenant_id, day,
         )
-        return {row["appt_time"] for row in rows}
+        return busy_intervals((row["appt_time"], row["duration_minutes"]) for row in rows)
 
     async def check_availability(self, date: str, time: str, service: str) -> dict[str, Any]:
         tenant_id = get_current_tenant_id()
+        profile = await current_profile()
         async with self._pool.acquire() as conn:
             busy = await self._local_busy(conn, tenant_id, dt_date.fromisoformat(date))
         verified = True
         try:
-            busy |= await self._calendar.busy_slots(date)
+            busy += await self._calendar.busy_times(date)
         except CalendarUnavailable:
             verified = False
-        available, alternatives, reason = self._calendar.evaluate(date, time, busy)
+        available, alternatives, reason = profile.evaluate(date, time, busy)
         result: dict[str, Any] = {"available": available, "date": date, "time": time, "service": service,
                                   "alternatives": alternatives, "reason": reason, "calendar_checked": verified}
         if not verified:
             result["note"] = UNVERIFIED_NOTE
         return result
 
-    async def book_appointment(self, date: str, time: str, service: str, patient_name: str, patient_phone: str) -> dict[str, Any]:
+    async def book_appointment(
+        self, date: str, time: str, service: str, patient_name: str, patient_phone: str,
+        restore_minutes: int | None = None,
+    ) -> dict[str, Any]:
         tenant_id = get_current_tenant_id()
+        profile = await current_profile()
+        minutes = restore_minutes or profile.slot_minutes
         day = dt_date.fromisoformat(date)
         event_id, booking_id = identifiers(tenant_id, date, time, service, patient_phone)
         record = {"booking_id": booking_id, "date": date, "time": time, "service": service,
-                  "patient_name": patient_name, "patient_phone": patient_phone}
+                  "patient_name": patient_name, "patient_phone": patient_phone, "duration_minutes": minutes}
+        taken = "Requested slot is already booked."
+
+        def refusal(busy: list[tuple[int, int]]) -> dict[str, Any] | None:
+            if restore_minutes is None:
+                available, alternatives, reason = profile.evaluate(date, time, busy)
+                return None if available else {"booked": False, "error": reason, "alternatives": alternatives}
+            if overlaps(to_minutes(time), minutes, busy):
+                return {"booked": False, "error": taken, "alternatives": profile.open_slots(date, busy)}
+            return None
+
         async with self._pool.acquire() as conn:
             existing = await conn.fetchrow("SELECT * FROM appointments WHERE tenant_id=$1 AND booking_id=$2", tenant_id, booking_id)
             if existing is not None and existing["status"] == "confirmed":
                 return {"booked": True, "idempotent_replay": True, **record, **self._sync_flags(existing["sync_status"])}
-            busy = await self._local_busy(conn, tenant_id, day)
-            available, alternatives, reason = self._calendar.evaluate(date, time, busy)
-            if not available:
-                return {"booked": False, "error": reason, "alternatives": alternatives}
+            refused = refusal(await self._local_busy(conn, tenant_id, day))
+            if refused:
+                return refused
             verified = True
             try:
-                if await self._calendar.slot_taken_by_other(date, time, event_id):
-                    busy |= await self._calendar.busy_slots(date, fresh=True)
-                    return {"booked": False, "error": "Requested slot is already booked.",
-                            "alternatives": [slot for slot in self._open(busy) if slot != time]}
+                if await self._calendar.slot_taken_by_other(date, time, event_id, minutes):
+                    busy = await self._local_busy(conn, tenant_id, day) + await self._calendar.busy_times(date, fresh=True)
+                    return {"booked": False, "error": taken,
+                            "alternatives": [slot for slot in profile.open_slots(date, busy) if slot != time]}
             except CalendarUnavailable:
                 verified = False
             try:
-                if existing is None:
-                    await conn.execute(
-                        "INSERT INTO appointments (tenant_id, booking_id, appt_date, appt_time, service, patient_name, patient_phone, status, sync_status)"
-                        " VALUES ($1,$2,$3,$4,$5,$6,$7,'confirmed','pending_sync')",
-                        tenant_id, booking_id, day, time, service, patient_name, patient_phone,
-                    )
-                else:
-                    await conn.execute(
-                        "UPDATE appointments SET status='confirmed', sync_status='pending_sync', patient_name=$3, sync_attempts=0, last_sync_error=NULL"
-                        " WHERE tenant_id=$1 AND booking_id=$2", tenant_id, booking_id, patient_name,
-                    )
+                async with conn.transaction():
+                    await conn.execute(DAY_LOCK, day_lock_key(tenant_id, date))
+                    refused = refusal(await self._local_busy(conn, tenant_id, day))
+                    if refused:
+                        return refused
+                    if existing is None:
+                        await conn.execute(
+                            "INSERT INTO appointments (tenant_id, booking_id, appt_date, appt_time, service, patient_name, patient_phone, status, sync_status, duration_minutes)"
+                            " VALUES ($1,$2,$3,$4,$5,$6,$7,'confirmed','pending_sync',$8)",
+                            tenant_id, booking_id, day, time, service, patient_name, patient_phone, minutes,
+                        )
+                    else:
+                        await conn.execute(
+                            "UPDATE appointments SET status='confirmed', sync_status='pending_sync', patient_name=$3, duration_minutes=$4,"
+                            " sync_attempts=0, last_sync_error=NULL WHERE tenant_id=$1 AND booking_id=$2",
+                            tenant_id, booking_id, patient_name, minutes,
+                        )
             except asyncpg.UniqueViolationError:
                 busy = await self._local_busy(conn, tenant_id, day)
-                return {"booked": False, "error": "Requested slot is already booked.", "alternatives": self._open(busy)}
+                return {"booked": False, "error": taken, "alternatives": profile.open_slots(date, busy)}
             status = "pending_sync"
             if verified:
                 try:
@@ -120,11 +145,6 @@ class HybridScheduleStore:
                 except CalendarUnavailable as exc:
                     await self._note_failure(conn, tenant_id, booking_id, exc)
             return {"booked": True, "idempotent_replay": False, **record, **self._sync_flags(status)}
-
-    def _open(self, busy: set[str]) -> list[str]:
-        from app.tools.appointment_tools import CLINIC_SLOTS
-
-        return [slot for slot in CLINIC_SLOTS if slot not in busy]
 
     @staticmethod
     def _sync_flags(sync_status: str) -> dict[str, Any]:
@@ -191,7 +211,7 @@ class HybridScheduleStore:
                             new_status = "synced"
                         elif row["status"] == "cancelled":
                             new_status = "synced"
-                        elif await self._calendar.slot_taken_by_other(date, row["appt_time"], event_id):
+                        elif await self._calendar.slot_taken_by_other(date, row["appt_time"], event_id, row["duration_minutes"]):
                             new_status = "conflict"
                         else:
                             await self._calendar.write_event(tenant_id, _public(row))
@@ -200,6 +220,9 @@ class HybridScheduleStore:
                     await self._note_failure(conn, tenant_id, booking_id, exc)
                     outcomes["still_down"] += 1
                     break
+                except ProfileUnavailable:
+                    outcomes["settings_unavailable"] += 1
+                    continue
                 await conn.execute(
                     "UPDATE appointments SET sync_status=$4, google_event_id=$5, synced_at=NOW(), last_sync_error=$6"
                     " WHERE tenant_id=$1 AND booking_id=$2 AND sync_status=$3",

@@ -8,6 +8,7 @@ import json
 import logging
 import time
 from datetime import date as dt_date, datetime, timedelta
+from uuid import uuid4
 from typing import Any, AsyncIterator
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, WebSocket
@@ -27,6 +28,8 @@ from app.services.llm_service import LLMService, LLMServiceError, MissingAPIKeyE
 from app.services.rate_limiter import RedisSlidingWindowRateLimiter, SlidingWindowRateLimiter
 from app.services.semantic_cache import SemanticCache
 from app.services import call_log as call_log_module
+from app.services import clinic_profile as clinic_profile_module
+from app.services.clinic_profile import ProfileUnavailable, configure_profile_loader, current_profile
 from app.services import callbacks as callbacks_module
 from app.services.call_log import MemoryCallLog, PostgresCallLog, configure_call_log
 from app.services.phone import configure_phone_policy
@@ -205,6 +208,7 @@ def create_app(
                 call_log_module.run_retention_loop(6 * 3600, cfg.transcript_retention_days)
             )
             async with pg_pool.acquire() as conn:
+                await conn.execute("ALTER TABLE appointments ADD COLUMN IF NOT EXISTS duration_minutes INT NOT NULL DEFAULT 60;")
                 await conn.execute("ALTER TABLE appointments DROP CONSTRAINT IF EXISTS appointments_tenant_id_appt_date_appt_time_key;")
                 await conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_appointments_active_slot ON appointments (tenant_id, appt_date, appt_time) WHERE status='confirmed';")
             prior_schedule_store = configure_schedule_store(PostgresScheduleStore(pg_pool))
@@ -305,6 +309,17 @@ def create_app(
         allow_methods=["*"],
         allow_headers=["*"],
     )
+    async def load_clinic(tenant_id: str) -> dict[str, Any] | None:
+        client = getattr(fastapi_app.state, "tenant_admin_client", None)
+        if client is None or client.is_closed:
+            return None
+        response = await client.get(f"{cfg.tenant_admin_url.rstrip('/')}/public/tenants/{tenant_id}")
+        if response.status_code == 404:
+            return None
+        response.raise_for_status()
+        return response.json()
+
+    configure_profile_loader(load_clinic)
     fastapi_app.state.agent = agent
     fastapi_app.state.conversation_store = store
     fastapi_app.state.voice_service = voice
@@ -632,6 +647,57 @@ def create_app(
         if not result.get("cancelled"):
             raise HTTPException(status_code=409, detail=result.get("error", "Could not cancel the appointment."))
         return {"cancelled": True}
+
+    async def fresh_profile(tenant_id: str) -> Any:
+        clinic_profile_module.forget(tenant_id)
+        with tenant_scope(tenant_id):
+            try:
+                return await current_profile()
+            except ProfileUnavailable:
+                raise HTTPException(status_code=503, detail="Clinic settings are unavailable.")
+
+    @fastapi_app.get("/api/schedule")
+    async def clinic_schedule(date: str | None = None, user: dict[str, Any] = Depends(current_user)) -> dict[str, Any]:
+        profile = await fresh_profile(user["tenant_id"])
+        result: dict[str, Any] = {"configured": profile.configured, "schedule": profile.schedule.model_dump(mode="json")}
+        if date:
+            try:
+                result.update(slots=profile.slots_for(date), closed_reason=profile.closed_reason(date))
+            except ValueError:
+                raise HTTPException(status_code=422, detail="Dates must look like 2026-12-31.")
+        return result
+
+    @fastapi_app.get("/api/schedule/outside-hours")
+    async def bookings_outside_hours(user: dict[str, Any] = Depends(current_user)) -> dict[str, Any]:
+        require_admin(user)
+        store = require_listing()
+        profile = await fresh_profile(user["tenant_id"])
+        today = datetime.now().date()
+        with tenant_scope(user["tenant_id"]):
+            rows = await store.list_appointments(today.isoformat(), (today + timedelta(days=365)).isoformat(), limit=1000)
+        return {"appointments": [row for row in rows if row["time"] not in profile.slots_for(row["date"])]}
+
+    class TestMessage(BaseModel):
+        message: str = Field(min_length=1, max_length=500)
+        conversation_id: str | None = None
+
+    @fastapi_app.post("/api/test-assistant")
+    async def try_assistant(
+        body: TestMessage, http_request: Request, user: dict[str, Any] = Depends(current_user)
+    ) -> dict[str, Any]:
+        require_admin(user)
+        tenant_id = user["tenant_id"]
+        await _enforce_rate_limit(http_request, tenant_id)
+        clinic = await get_tenant_configuration(tenant_id)
+        await fresh_profile(tenant_id)
+        cid = body.conversation_id
+        if not call_log_module.is_test_conversation(cid):
+            cid = f"{call_log_module.TEST_CONVERSATION_PREFIX}{uuid4().hex}"
+        result = await agent.handle_message(
+            body.message, conversation_id=cid, tenant_id=tenant_id,
+            clinic_name=clinic["clinic_name"], clinic_timezone=clinic["timezone"],
+        )
+        return {"conversation_id": result.conversation_id, "reply": result.reply}
 
     class RescheduleBody(BaseModel):
         new_date: str

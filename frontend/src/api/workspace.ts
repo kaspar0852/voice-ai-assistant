@@ -1,4 +1,5 @@
 import { authorizedFetch } from "./portal";
+import type { ScheduleConfig } from "../types";
 
 const env = (import.meta as unknown as { env?: Record<string, string> }).env ?? {};
 const API_BASE = env.VITE_API_BASE_URL || "http://localhost:8000";
@@ -77,3 +78,14 @@ export const deleteConversation = (token: string, id: string) =>
   call<{ deleted: boolean }>(token, `/api/conversations/${encodeURIComponent(id)}`, { method: "DELETE" });
 
 export const fetchInsights = (token: string, days: number) => call<Insights>(token, `/api/insights?days=${days}`);
+
+export const fetchSchedule = (token: string, date?: string) =>
+  call<{ configured: boolean; schedule: ScheduleConfig; slots?: string[]; closed_reason?: string | null }>(
+    token, `/api/schedule${date ? `?date=${encodeURIComponent(date)}` : ""}`);
+
+export const fetchOutsideHours = (token: string) => call<{ appointments: Appointment[] }>(token, "/api/schedule/outside-hours");
+
+export const askTestAssistant = (token: string, message: string, conversationId: string | null) =>
+  call<{ conversation_id: string; reply: string }>(token, "/api/test-assistant", {
+    method: "POST", body: JSON.stringify({ message, conversation_id: conversationId }),
+  });

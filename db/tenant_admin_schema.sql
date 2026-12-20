@@ -5,6 +5,7 @@ CREATE TABLE IF NOT EXISTS tenants (
     palette TEXT NOT NULL DEFAULT 'ocean',
     voice_id TEXT NOT NULL DEFAULT 'alloy',
     logo_path TEXT,
+    schedule_config JSONB,
     is_active BOOLEAN NOT NULL DEFAULT TRUE,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()

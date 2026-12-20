@@ -15,6 +15,8 @@ from fastapi import WebSocket, WebSocketDisconnect
 
 from app.config import Settings
 from app.services import call_log
+from app.services.clinic_profile import current_profile_or_none, live_facts
+from app.services.tenant_context import tenant_scope
 from app.services.live_actions import ActionGate, GateOutcome
 from app.services.live_client import (
     LiveConnection,
@@ -24,7 +26,7 @@ from app.services.live_client import (
     open_live_session,
 )
 from app.services.live_prompts import build_live_instructions
-from app.tools.definitions import TOOLS
+from app.tools.definitions import TOOLS, tools_for
 
 logger = logging.getLogger("front_desk.live")
 TRAILING_SILENCE_MS = 700
@@ -86,6 +88,7 @@ class LiveCall:
         self.last_output_at = 0.0
         self.first_audio_recorded = False
         self.turn_tools = 0
+        self.claim_corrected = False
         self.delegations_in_flight: dict[str, float] = {}
         self.last_caller_audio_at = clock()
         self.delegation_done_at: float | None = None
@@ -105,6 +108,7 @@ class LiveCall:
         await self.end_audio_stream()
         self.reply_parts.clear()
         self.turn_tools = 0
+        self.claim_corrected = False
         await self.to_browser({"type": "interrupted", "cancelled": had_output})
 
     async def handle_browser(self) -> None:
@@ -165,6 +169,7 @@ class LiveCall:
                     self.last_output_at = self.clock()
                     self.delegation_done_at = None
                     await self.to_browser({"type": "text_delta", "delta": delta})
+                    await self.correct_false_claim()
             elif kind == "session.input_transcript.delta":
                 self.last_input_delta_at = self.clock()
                 if self.utterance_open and event.get("delta"):
@@ -182,6 +187,14 @@ class LiveCall:
             elif kind == "session.closed":
                 self.metrics.end_reason = (event.get("reason") or "closed")
                 return
+
+    async def correct_false_claim(self) -> None:
+        if self.claim_corrected:
+            return
+        outcome = await self.gate.check_spoken("".join(self.reply_parts))
+        if outcome is not None:
+            self.claim_corrected = True
+            await self.apply_outcome(outcome)
 
     async def on_audio(self, delta_b64: str) -> None:
         if not delta_b64 or self.capturing:
@@ -275,6 +288,7 @@ class LiveCall:
         self.delegation_done_at = None
         reply = "".join(self.reply_parts).strip()
         self.reply_parts = []
+        self.claim_corrected = False
         if reply:
             await call_log.record_message(self.conversation_id, "live", "assistant", reply, self.gate.tenant_id)
         self.metrics.turns += 1
@@ -322,15 +336,17 @@ class LiveGateway:
         cfg = self._cfg
         clinic = clinic_name or cfg.clinic_name
         voice: Any = {"id": custom_voice_id or cfg.openai_live_custom_voice_id} if (custom_voice_id or cfg.openai_live_custom_voice_id) else cfg.openai_live_voice
+        with tenant_scope(tenant_id):
+            profile = await current_profile_or_none()
         start = build_session_start(
             model=cfg.openai_live_model,
-            instructions=build_live_instructions(clinic, speak_first=cfg.live_speak_first, clinic_facts=self._clinic_facts),
+            instructions=build_live_instructions(clinic, speak_first=cfg.live_speak_first, clinic_facts=live_facts(profile, self._clinic_facts)),
             voice=voice,
             delegate_model=cfg.openai_live_delegate_model,
             backend_instructions=self._agent.build_instructions(
-                voice_mode=True, clinic_name=clinic, clinic_timezone=clinic_timezone
+                voice_mode=True, clinic_name=clinic, clinic_timezone=clinic_timezone, profile=profile
             ),
-            tools=TOOLS,
+            tools=tools_for(profile.service_ids) if profile and profile.configured else TOOLS,
         )
         self._active += 1
         try:

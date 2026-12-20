@@ -44,6 +44,27 @@ def bind(conversation_id: str, channel: str) -> None:
     _scope.set((conversation_id, channel))
 
 
+TEST_CONVERSATION_PREFIX = "test-"
+
+
+def is_test_conversation(conversation_id: str | None) -> bool:
+    return bool(conversation_id) and conversation_id.startswith(TEST_CONVERSATION_PREFIX)
+
+
+def current_conversation_id() -> str | None:
+    scope = _scope.get()
+    return scope[0] if scope else None
+
+
+async def recorded_outcomes(tenant_id: str, conversation_id: str) -> set[str]:
+    try:
+        row = await call_log.get(tenant_id, conversation_id)
+    except Exception as exc:
+        logger.warning(json.dumps({"event": "call_log_failed", "error": type(exc).__name__}))
+        return set()
+    return set(row["outcomes"]) if row else set()
+
+
 def outcome_for(tool: str, result: dict[str, Any]) -> str | None:
     if tool == "book_appointment" and result.get("booked") and not result.get("idempotent_replay"):
         return "booked"
@@ -259,6 +280,8 @@ def configure_call_log(store: Any) -> Any:
 
 
 async def record_message(conversation_id: str, channel: str, role: str, text: str, tenant_id: str | None = None) -> None:
+    if is_test_conversation(conversation_id):
+        return
     try:
         await call_log.add_message(tenant_id or get_current_tenant_id(), conversation_id, channel, role, text)
     except Exception as exc:
@@ -268,7 +291,7 @@ async def record_message(conversation_id: str, channel: str, role: str, text: st
 async def note_tool_result(tool: str, result: dict[str, Any]) -> None:
     scope = _scope.get()
     outcome = outcome_for(tool, result)
-    if scope is None or outcome is None:
+    if scope is None or outcome is None or is_test_conversation(scope[0]):
         return
     try:
         await call_log.add_outcome(get_current_tenant_id(), scope[0], scope[1], outcome)

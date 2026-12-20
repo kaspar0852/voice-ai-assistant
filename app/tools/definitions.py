@@ -1,3 +1,4 @@
+import copy
 from typing import Any
 
 
@@ -188,3 +189,12 @@ TOOLS: list[dict[str, Any]] = [
     RESCHEDULE_APPOINTMENT_DEF,
     REQUEST_CALLBACK_DEF,
 ]
+
+
+def tools_for(service_ids: list[str]) -> list[dict[str, Any]]:
+    tools = copy.deepcopy(TOOLS)
+    for tool in tools:
+        properties = tool["parameters"]["properties"]
+        if "service" in properties:
+            properties["service"]["enum"] = list(service_ids)
+    return tools

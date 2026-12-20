@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+import json
 import os
 from pathlib import Path
 import re
@@ -16,6 +17,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field, field_validator
 
 from app.auth_tokens import decode_token
+from app.services.clinic_profile import ScheduleConfig
 
 DATABASE_URL = os.getenv("DATABASE_URL", "")
 JWT_SECRET = os.getenv("AUTH_JWT_SECRET", "")
@@ -42,6 +44,7 @@ class TenantUpdate(BaseModel):
     palette: str | None = None
     voice_id: str | None = None
     is_active: bool | None = None
+    schedule_config: ScheduleConfig | None = None
 
 
 class ClinicUserCreate(BaseModel):
@@ -57,8 +60,16 @@ def _tenant_json(row: Any, request: Request) -> dict[str, Any]:
         "tenant_id": row["tenant_id"], "clinic_name": row["clinic_name"],
         "timezone": row["timezone"], "palette": row["palette"], "voice_id": row["voice_id"],
         "logo_url": logo_url, "is_active": row["is_active"],
+        "schedule_config": json.loads(row["schedule_config"]) if row["schedule_config"] else None,
         "created_at": row["created_at"].isoformat(), "updated_at": row["updated_at"].isoformat(),
     }
+
+
+def _column_values(body: TenantUpdate, exclude: set[str] | None = None) -> dict[str, Any]:
+    values = body.model_dump(mode="json", exclude_unset=True, exclude=exclude)
+    if values.get("schedule_config") is not None:
+        values["schedule_config"] = json.dumps(values["schedule_config"])
+    return values
 
 
 def _validate_timezone(value: str) -> str:
@@ -78,6 +89,7 @@ def create_app() -> FastAPI:
         if len(JWT_SECRET) < 32 or not SERVICE_TOKEN:
             raise RuntimeError("AUTH_JWT_SECRET and IDENTITY_SERVICE_TOKEN must be configured.")
         app.state.pool = await asyncpg.create_pool(DATABASE_URL)
+        await app.state.pool.execute("ALTER TABLE tenants ADD COLUMN IF NOT EXISTS schedule_config JSONB")
         app.state.http = httpx.AsyncClient(timeout=10)
         LOGO_DIR.mkdir(parents=True, exist_ok=True)
         try:
@@ -155,7 +167,7 @@ def create_app() -> FastAPI:
     @app.patch("/admin/tenants/{tenant_id}")
     async def update_tenant(tenant_id: str, body: TenantUpdate, request: Request, user: dict[str, Any] = Depends(current_user)) -> dict[str, Any]:
         require_system_admin(user)
-        values = body.model_dump(exclude_unset=True)
+        values = _column_values(body)
         if not values:
             raise HTTPException(status_code=400, detail="Provide at least one setting to update.")
         if values.get("palette") and values["palette"] not in PALETTES:
@@ -245,7 +257,7 @@ def create_app() -> FastAPI:
         return result.json()
 
     async def patch_clinic_settings(tenant_id: str, body: TenantUpdate, request: Request) -> dict[str, Any]:
-        values = body.model_dump(exclude_unset=True, exclude={"is_active"})
+        values = _column_values(body, exclude={"is_active"})
         if not values:
             raise HTTPException(status_code=400, detail="Provide at least one setting to update.")
         if values.get("palette") and values["palette"] not in PALETTES:
